@@ -1,0 +1,276 @@
+name: terraform-gitops
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "infra/**"
+      - ".github/workflows/terraform-gitops.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "infra/**"
+      - ".github/workflows/terraform-gitops.yml"
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Promotion target"
+        required: true
+        type: choice
+        options:
+          - staging
+          - prod
+      ref:
+        description: "Commit SHA that already passed the lower environment"
+        required: true
+        type: string
+      stack:
+        description: "Terraform root module"
+        required: true
+        default: "infra/platform"
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: write
+
+env:
+  AWS_REGION: us-east-1
+  TF_STACK: infra/platform
+
+jobs:
+  pr-plan:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      - name: Configure AWS credentials for read-only plan
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Terraform init
+        run: |
+          terraform -chdir=${TF_STACK} init \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET_DEV }}" \
+            -backend-config="key=platform/dev/${TF_STACK}/terraform.tfstate" \
+            -backend-config="region=${AWS_REGION}"
+
+      - name: Terraform checks
+        run: |
+          terraform -chdir=${TF_STACK} fmt -check -recursive
+          terraform -chdir=${TF_STACK} validate
+
+      - name: Speculative plan
+        id: plan
+        continue-on-error: true
+        run: |
+          # PR plans stay read-only and should not create state locks.
+          terraform -chdir=${TF_STACK} plan \
+            -input=false \
+            -lock=false \
+            -no-color 2>&1 | tee plan_output.txt
+          exit ${PIPESTATUS[0]}
+
+      - name: Post plan as PR comment
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+            const plan = fs.readFileSync('plan_output.txt', 'utf8');
+            const status = '${{ steps.plan.outcome }}' === 'success' ? '✅' : '❌';
+            const body = `## ${status} Terraform Plan \`${process.env.TF_STACK}\`\n\`\`\`\n${plan}\n\`\`\``;
+            await github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body,
+            });
+
+      - name: Fail if plan errored
+        if: steps.plan.outcome == 'failure'
+        run: exit 1
+
+  apply-dev:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: dev
+    concurrency:
+      group: tf-dev-${{ env.TF_STACK }}
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      - name: Configure AWS credentials for dev apply
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN_DEV }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Terraform init
+        run: |
+          terraform -chdir=${TF_STACK} init \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET_DEV }}" \
+            -backend-config="key=platform/dev/${TF_STACK}/terraform.tfstate" \
+            -backend-config="region=${AWS_REGION}"
+
+      - name: Create locked plan
+        run: |
+          terraform -chdir=${TF_STACK} plan \
+            -input=false \
+            -lock-timeout=10m \
+            -out=tfplan
+
+      - name: Upload reviewed plan artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-dev-${{ github.sha }}
+          path: ${{ env.TF_STACK }}/tfplan
+
+      - name: Apply reviewed plan
+        run: |
+          terraform -chdir=${TF_STACK} apply \
+            -input=false \
+            -lock-timeout=10m \
+            tfplan
+
+  plan-promotion:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: tf-${{ inputs.environment }}-${{ inputs.stack }}
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout selected commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Select target environment settings
+        run: |
+          echo "TF_STACK=${{ inputs.stack }}" >> "${GITHUB_ENV}"
+          case "${{ inputs.environment }}" in
+            staging)
+              echo "AWS_ROLE_ARN=${{ vars.AWS_PLAN_ROLE_ARN_STAGING }}" >> "${GITHUB_ENV}"
+              echo "TF_STATE_BUCKET=${{ vars.TF_STATE_BUCKET_STAGING }}" >> "${GITHUB_ENV}"
+              ;;
+            prod)
+              echo "AWS_ROLE_ARN=${{ vars.AWS_PLAN_ROLE_ARN_PROD }}" >> "${GITHUB_ENV}"
+              echo "TF_STATE_BUCKET=${{ vars.TF_STATE_BUCKET_PROD }}" >> "${GITHUB_ENV}"
+              ;;
+            *)
+              echo "Unsupported environment" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      - name: Configure AWS credentials for target plan role
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Terraform init
+        run: |
+          terraform -chdir=${TF_STACK} init \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="key=platform/${{ inputs.environment }}/${TF_STACK}/terraform.tfstate" \
+            -backend-config="region=${AWS_REGION}"
+
+      - name: Create speculative promotion plan
+        run: |
+          # Plan role is read-only — no S3 write access to acquire a lockfile.
+          # The apply job (which uses the apply role) will acquire the lock.
+          terraform -chdir=${TF_STACK} plan \
+            -input=false \
+            -lock=false \
+            -no-color \
+            -out=tfplan
+
+      - name: Upload reviewed plan artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-${{ inputs.environment }}-${{ github.run_id }}
+          path: ${{ env.TF_STACK }}/tfplan
+
+  apply-promotion:
+    if: github.event_name == 'workflow_dispatch'
+    needs: plan-promotion
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: tf-${{ inputs.environment }}-${{ inputs.stack }}
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout selected commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Select target environment settings
+        run: |
+          echo "TF_STACK=${{ inputs.stack }}" >> "${GITHUB_ENV}"
+          case "${{ inputs.environment }}" in
+            staging)
+              echo "AWS_ROLE_ARN=${{ vars.AWS_APPLY_ROLE_ARN_STAGING }}" >> "${GITHUB_ENV}"
+              echo "TF_STATE_BUCKET=${{ vars.TF_STATE_BUCKET_STAGING }}" >> "${GITHUB_ENV}"
+              ;;
+            prod)
+              echo "AWS_ROLE_ARN=${{ vars.AWS_APPLY_ROLE_ARN_PROD }}" >> "${GITHUB_ENV}"
+              echo "TF_STATE_BUCKET=${{ vars.TF_STATE_BUCKET_PROD }}" >> "${GITHUB_ENV}"
+              ;;
+            *)
+              echo "Unsupported environment" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      - name: Configure AWS credentials for target apply role
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Terraform init
+        run: |
+          terraform -chdir=${TF_STACK} init \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="key=platform/${{ inputs.environment }}/${TF_STACK}/terraform.tfstate" \
+            -backend-config="region=${AWS_REGION}"
+
+      - name: Download reviewed plan artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: tfplan-${{ inputs.environment }}-${{ github.run_id }}
+          path: ${{ env.TF_STACK }}
+
+      - name: Apply reviewed plan
+        run: |
+          terraform -chdir=${TF_STACK} apply \
+            -input=false \
+            -lock-timeout=10m \
+            tfplan
